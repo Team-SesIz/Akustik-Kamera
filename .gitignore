@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# ayrı repo (Team-SesIz/microphone-simulations); buraya gömülmesin
+microphone-simulations/
