@@ -21,7 +21,7 @@
     position: relative; flex: 1 1 640px; max-width: 960px;
     background: #000; border-radius: 8px; overflow: hidden; aspect-ratio: 4 / 3;
   }
-  #stage video, #stage canvas {
+  #stage video, #stage canvas, #stage img {
     position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
   }
   #overlay { pointer-events: none; }
@@ -58,6 +58,7 @@
 <main>
   <div id="stage">
     <video id="video" autoplay playsinline muted></video>
+    <img id="mjpeg" alt="" style="display:none" crossorigin="anonymous">
     <canvas id="overlay"></canvas>
     <div id="placeholder">“Kamerayı başlat” düğmesine basın</div>
   </div>
@@ -67,6 +68,10 @@
       <h2>Kamera</h2>
       <label for="cameraSelect">Kaynak</label>
       <select id="cameraSelect"><option value="">Varsayılan kamera</option></select>
+      <div id="mjpegBox" style="margin-top:8px; display:none">
+        <label for="mjpegUrl">UNO Q kamera akış adresi</label>
+        <input id="mjpegUrl" type="text" value="http://localhost:8080/stream">
+      </div>
       <div class="row" style="margin-top:8px">
         <button id="startBtn">Kamerayı başlat</button>
         <button id="stopBtn" class="secondary">Durdur</button>
@@ -82,10 +87,23 @@
         <option value="ws">WebSocket (gerçek veri)</option>
       </select>
 
+      <div id="demoBox" style="margin-top:8px">
+        <label for="scenario">Demo senaryosu</label>
+        <select id="scenario">
+          <option value="moving" selected>Hareketli kaynak</option>
+          <option value="fixed">Sabit kaynak (orta)</option>
+          <option value="two">İki kaynak</option>
+        </select>
+      </div>
+
       <div id="wsBox" style="margin-top:8px; display:none">
         <label for="wsUrl">WebSocket adresi</label>
         <input id="wsUrl" type="text" value="ws://localhost:8765">
-        <button id="wsBtn" style="margin-top:6px">Bağlan</button>
+        <div class="row" style="margin-top:6px">
+          <button id="wsBtn">Bağlan</button>
+          <button id="wsStopBtn" class="secondary">Kes</button>
+        </div>
+        <div id="wsState" style="font-size:12px; margin-top:6px; color:#9aa4b2">● Bağlı değil</div>
       </div>
 
       <label for="opacity" style="margin-top:10px">Saydamlık</label>
@@ -93,6 +111,11 @@
 
       <label for="threshold">Eşik (altını gizle)</label>
       <input id="threshold" type="range" min="0" max="0.9" step="0.05" value="0.2">
+
+      <label for="smoothing">Yumuşatma (titremeyi azaltır)</label>
+      <input id="smoothing" type="range" min="0" max="0.95" step="0.05" value="0.7">
+
+      <label style="margin-top:6px"><input id="showPeak" type="checkbox" checked style="width:auto"> Tepe noktasını işaretle</label>
 
       <div style="margin-top:8px">
         <canvas id="legend" width="256" height="12" style="width:100%"></canvas>
@@ -103,6 +126,10 @@
     <section>
       <h2>Son ölçüm</h2>
       <div id="peak">—</div>
+    </section>
+
+    <section>
+      <button id="snapBtn">📷 Ekran görüntüsü al</button>
     </section>
   </aside>
 </main>
@@ -132,6 +159,7 @@ const peakEl = document.getElementById('peak');
 
 let stream = null;
 let lastFrame = null;
+let peak = null;
 let ws = null;
 let frameCount = 0;
 let fps = 0;
@@ -175,13 +203,34 @@ async function listCameras() {
       o.textContent = c.label || `Kamera ${i + 1}`;
       cameraSelect.appendChild(o);
     });
+    const net = document.createElement('option');
+    net.value = '__mjpeg__';
+    net.textContent = 'UNO Q kamerası (ağ akışı)';
+    cameraSelect.appendChild(net);
     cameraSelect.value = current;
   } catch (e) { console.warn(e); }
 }
 
+const mjpeg = document.getElementById('mjpeg');
+function usingMjpeg() { return cameraSelect.value === '__mjpeg__'; }
+
 async function startCamera() {
   stopCamera();
   const id = cameraSelect.value;
+  // --- 4. HAFTA: Kamera UNO Q'dan ağ üzerinden (MJPEG) ---
+  if (id === '__mjpeg__') {
+    mjpeg.onerror = () => {
+      placeholder.style.display = 'flex';
+      placeholder.textContent = 'UNO Q kamera akışına ulaşılamadı. Adresi ve camera_server.py\'nin çalıştığını kontrol edin.';
+    };
+    mjpeg.onload = () => { placeholder.style.display = 'none'; };
+    mjpeg.src = document.getElementById('mjpegUrl').value;
+    mjpeg.style.display = 'block';
+    video.style.display = 'none';
+    placeholder.style.display = 'none';
+    return;
+  }
+  video.style.display = 'block';
   const constraints = {
     video: id ? { deviceId: { exact: id } } : { width: { ideal: 1280 }, height: { ideal: 720 } },
     audio: false
@@ -199,6 +248,8 @@ async function startCamera() {
 }
 
 function stopCamera() {
+  mjpeg.removeAttribute('src');
+  mjpeg.style.display = 'none';
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null;
   video.srcObject = null;
@@ -216,16 +267,45 @@ function updateHeatmap(frame) {
     console.warn('Hatalı çerçeve: data uzunluğu w*h değil', frame);
     return;
   }
-  lastFrame = frame;
   frameCount++;
 
-  // En yüksek noktayı bul (ses kaynağının tahmini konumu)
+  // --- ÖZELLİK 2: Yumuşatma ---
+  // yeni = k * eski + (1 - k) * gelen   (k büyüdükçe görüntü daha sakin)
+  const k = parseFloat(document.getElementById('smoothing').value);
+  let data = frame.data;
+  if (lastFrame && lastFrame.w === frame.w && lastFrame.h === frame.h) {
+    data = frame.data.map((v, i) => k * lastFrame.data[i] + (1 - k) * v);
+  }
+  lastFrame = { t: frame.t, w: frame.w, h: frame.h, data };
+
+  // --- ÖZELLİK 1: Tepe noktası (ses kaynağının tahmini konumu) ---
   let maxV = -Infinity, maxI = 0;
-  frame.data.forEach((v, i) => { if (v > maxV) { maxV = v; maxI = i; } });
+  data.forEach((v, i) => { if (v > maxV) { maxV = v; maxI = i; } });
   const px = (maxI % frame.w) / (frame.w - 1);
   const py = Math.floor(maxI / frame.w) / (frame.h - 1);
+  peak = { x: px, y: py, v: maxV };
   peakEl.textContent =
     `Tepe: ${(maxV * 100).toFixed(0)}% · konum x=${(px * 100).toFixed(0)}%, y=${(py * 100).toFixed(0)}%`;
+}
+
+function drawPeakMarker(c, x, y, v) {
+  const r = Math.max(14, c.canvas.width * 0.025);
+  c.save();
+  c.lineWidth = 3;
+  c.strokeStyle = '#ffffff';
+  c.shadowColor = 'rgba(0,0,0,0.8)';
+  c.shadowBlur = 6;
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.stroke();          // halka
+  c.beginPath();                                                       // artı
+  c.moveTo(x - r * 1.6, y); c.lineTo(x - r * 0.5, y);
+  c.moveTo(x + r * 0.5, y); c.lineTo(x + r * 1.6, y);
+  c.moveTo(x, y - r * 1.6); c.lineTo(x, y - r * 0.5);
+  c.moveTo(x, y + r * 0.5); c.lineTo(x, y + r * 1.6);
+  c.stroke();
+  c.font = `bold ${Math.round(r * 0.9)}px system-ui`;                  // etiket
+  c.fillStyle = '#ffffff';
+  c.fillText(`${Math.round(v * 100)}%`, x + r * 1.2, y - r * 1.2);
+  c.restore();
 }
 
 function render() {
@@ -254,6 +334,11 @@ function render() {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(gridCanvas, 0, 0, overlay.width, overlay.height);
+
+    // Tepe noktası işareti: halka + artı + etiket
+    if (peak && document.getElementById('showPeak').checked && peak.v >= th) {
+      drawPeakMarker(ctx, peak.x * overlay.width, peak.y * overlay.height, peak.v);
+    }
   }
 
   // FPS (ısı haritası güncelleme hızı)
@@ -261,7 +346,7 @@ function render() {
   if (now - fpsTimer > 1000) {
     fps = frameCount * 1000 / (now - fpsTimer);
     frameCount = 0; fpsTimer = now;
-    const cam = stream ? 'Kamera açık' : 'Kamera kapalı';
+    const cam = (stream || mjpeg.getAttribute('src')) ? 'Kamera açık' : 'Kamera kapalı';
     const src = { off: 'ısı haritası kapalı', demo: 'demo veri', ws: ws && ws.readyState === 1 ? 'WebSocket bağlı' : 'WebSocket bağlı değil' }[sourceSelect.value];
     statusEl.textContent = `${cam} · ${src} · ${fps.toFixed(1)} kare/sn`;
   }
@@ -276,13 +361,28 @@ function startDemo() {
   const w = 16, h = 12;
   demoTimer = setInterval(() => {
     const t = performance.now() / 1000;
-    const cx = 0.5 + 0.35 * Math.cos(t * 0.6);
-    const cy = 0.5 + 0.25 * Math.sin(t * 0.9);
+    // --- ÖZELLİK 3: Test senaryoları ---
+    // Her kaynak: { x, y (0–1 arası konum), g (güç) }
+    const scenario = document.getElementById('scenario').value;
+    let sources;
+    if (scenario === 'fixed') {
+      sources = [{ x: 0.5, y: 0.5, g: 1 }];
+    } else if (scenario === 'two') {
+      sources = [
+        { x: 0.25, y: 0.4, g: 1 },
+        { x: 0.75 + 0.05 * Math.sin(t), y: 0.6, g: 0.7 }
+      ];
+    } else {
+      sources = [{ x: 0.5 + 0.35 * Math.cos(t * 0.6), y: 0.5 + 0.25 * Math.sin(t * 0.9), g: 1 }];
+    }
     const data = [];
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
-        const dx = x / (w - 1) - cx, dy = y / (h - 1) - cy;
-        const v = Math.exp(-(dx * dx + dy * dy) / 0.02) + Math.random() * 0.08;
+        let v = Math.random() * 0.25; // gürültü (gerçek veri de gürültülü olacak)
+        for (const s of sources) {
+          const dx = x / (w - 1) - s.x, dy = y / (h - 1) - s.y;
+          v += s.g * Math.exp(-(dx * dx + dy * dy) / 0.02);
+        }
         data.push(Math.min(1, v));
       }
     }
@@ -292,32 +392,126 @@ function startDemo() {
 function stopDemo() { if (demoTimer) clearInterval(demoTimer); demoTimer = null; }
 
 /* ---------- WebSocket (gerçek veri) ---------- */
-function connectWs() {
-  if (ws) ws.close();
-  try {
-    ws = new WebSocket(document.getElementById('wsUrl').value);
-    ws.onmessage = ev => {
-      try { updateHeatmap(JSON.parse(ev.data)); } catch (e) { console.warn('JSON okunamadı', e); }
-    };
-    ws.onclose = () => console.log('WebSocket kapandı');
-    ws.onerror = e => console.warn('WebSocket hatası', e);
-  } catch (e) { alert('Bağlanılamadı: ' + e.message); }
+// --- 3. HAFTA: Gerçek veriye bağlanma ---
+// Bağlantı koparsa 2 sn sonra kendiliğinden yeniden dener.
+// Gelen her mesaj kontrol edilir; hatalı mesaj sayısı ekranda gösterilir.
+let wsWanted = false;      // kullanıcı bağlanmak istiyor mu
+let reconnectTimer = null;
+let badMsgCount = 0;
+let lastMsgTime = 0;
+const wsStateEl = document.getElementById('wsState');
+
+function setWsState(text, color) {
+  wsStateEl.textContent = text;
+  wsStateEl.style.color = color;
 }
+
+function connectWs() {
+  wsWanted = true;
+  clearTimeout(reconnectTimer);
+  if (ws) { ws.onclose = null; ws.close(); }
+  const url = document.getElementById('wsUrl').value;
+  setWsState('● Bağlanıyor…', '#e0b341');
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    setWsState('● Adres hatalı: ' + e.message, '#e05a4f');
+    return;
+  }
+  ws.onopen = () => { badMsgCount = 0; setWsState('● Bağlı', '#4fbf6a'); };
+  ws.onmessage = ev => {
+    let frame;
+    try { frame = JSON.parse(ev.data); } catch (e) { frame = null; }
+    const ok = frame && Number.isInteger(frame.w) && Number.isInteger(frame.h) &&
+               Array.isArray(frame.data) && frame.data.length === frame.w * frame.h;
+    if (!ok) {
+      badMsgCount++;
+      setWsState(`● Bağlı — ${badMsgCount} hatalı mesaj (konsola bakın)`, '#e0b341');
+      console.warn('Formata uymayan mesaj:', ev.data.slice(0, 200));
+      return;
+    }
+    lastMsgTime = performance.now();
+    updateHeatmap(frame);
+  };
+  ws.onclose = () => {
+    if (!wsWanted) { setWsState('● Bağlı değil', '#9aa4b2'); return; }
+    setWsState('● Bağlantı koptu, 2 sn sonra tekrar deneniyor…', '#e05a4f');
+    reconnectTimer = setTimeout(connectWs, 2000);
+  };
+  ws.onerror = () => {}; // onclose zaten ardından çalışır
+}
+
+function disconnectWs() {
+  wsWanted = false;
+  clearTimeout(reconnectTimer);
+  if (ws) ws.close();
+  ws = null;
+  setWsState('● Bağlı değil', '#9aa4b2');
+}
+
+// Bağlı ama 3 sn'dir veri gelmiyorsa uyar (algoritma takılmış olabilir)
+setInterval(() => {
+  if (ws && ws.readyState === 1 && lastMsgTime && performance.now() - lastMsgTime > 3000) {
+    setWsState('● Bağlı ama veri gelmiyor', '#e0b341');
+  }
+}, 1000);
 
 /* ---------- Kontroller ---------- */
 function applySource() {
   const s = sourceSelect.value;
   wsBox.style.display = s === 'ws' ? 'block' : 'none';
+  document.getElementById('demoBox').style.display = s === 'demo' ? 'block' : 'none';
   if (s === 'demo') startDemo(); else stopDemo();
-  if (s !== 'ws' && ws) { ws.close(); ws = null; }
+  if (s !== 'ws' && ws) disconnectWs();
   if (s === 'off') { lastFrame = null; peakEl.textContent = '—'; }
 }
 
+/* ---------- ÖZELLİK 4: Ekran görüntüsü ---------- */
+// Kamera karesini ve ısı haritasını tek bir canvas'ta birleştirip PNG olarak indirir.
+function takeSnapshot() {
+  const snap = document.createElement('canvas');
+  snap.width = overlay.width;
+  snap.height = overlay.height;
+  const s = snap.getContext('2d');
+  s.fillStyle = '#000';
+  s.fillRect(0, 0, snap.width, snap.height);
+  if (usingMjpeg() && mjpeg.naturalWidth) {
+    s.drawImage(mjpeg, 0, 0, snap.width, snap.height);
+  } else if (stream && video.videoWidth) {
+    // Videoyu ekrandaki gibi kırparak çiz (object-fit: cover)
+    const vr = video.videoWidth / video.videoHeight, cr = snap.width / snap.height;
+    let sw = video.videoWidth, sh = video.videoHeight, sx = 0, sy = 0;
+    if (vr > cr) { sw = sh * cr; sx = (video.videoWidth - sw) / 2; }
+    else { sh = sw / cr; sy = (video.videoHeight - sh) / 2; }
+    s.drawImage(video, sx, sy, sw, sh, 0, 0, snap.width, snap.height);
+  }
+  s.drawImage(overlay, 0, 0);
+  const a = document.createElement('a');
+  a.download = `akustik-kamera-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+  try {
+    a.href = snap.toDataURL('image/png');
+  } catch (e) {
+    alert('Ekran görüntüsü alınamadı: kamera sunucusu başka adreste ve izin vermiyor (CORS).');
+    return;
+  }
+  a.click();
+}
+
+document.getElementById('snapBtn').onclick = takeSnapshot;
 document.getElementById('startBtn').onclick = startCamera;
 document.getElementById('stopBtn').onclick = stopCamera;
 document.getElementById('wsBtn').onclick = connectWs;
+document.getElementById('wsStopBtn').onclick = disconnectWs;
 sourceSelect.onchange = applySource;
-cameraSelect.onchange = () => { if (stream) startCamera(); };
+cameraSelect.onchange = () => {
+  document.getElementById('mjpegBox').style.display = usingMjpeg() ? 'block' : 'none';
+  if (stream || mjpeg.getAttribute('src')) startCamera();
+};
+// Panel UNO Q'dan açıldıysa adresleri kartın adresine göre otomatik ayarla
+if (!['localhost', '127.0.0.1', ''].includes(location.hostname)) {
+  document.getElementById('wsUrl').value = `ws://${location.hostname}:8765`;
+  document.getElementById('mjpegUrl').value = `http://${location.hostname}:8080/stream`;
+}
 
 window.updateHeatmap = updateHeatmap; // konsoldan test için
 listCameras();

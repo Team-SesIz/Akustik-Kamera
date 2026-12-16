@@ -41,3 +41,34 @@ Algoritma her karede şu JSON'u gönderir:
 - [x] Kamera akışı web'de (kamera seçimi dahil)
 - [x] Isı haritası katmanı, renk ölçeği, saydamlık ve eşik ayarı
 - [x] Demo veri + WebSocket bağlantısı (2. hafta işinin altyapısı)
+
+## Durum (2. hafta)
+
+- [x] Tepe noktası işareti (halka + artı + yüzde etiketi)
+- [x] Zamanla yumuşatma, "Yumuşatma" kaydırıcısı (titremeyi azaltır)
+- [x] Demo senaryoları: hareketli, sabit, iki kaynak
+- [x] Ekran görüntüsü butonu (kamera + ısı haritası tek PNG)
+
+## Durum (3. hafta)
+
+- [x] WebSocket bağlantı durumu ekranda (bağlı / koptu / veri gelmiyor)
+- [x] Bağlantı koparsa otomatik yeniden bağlanma
+- [x] Formata uymayan mesajlar sayılıp konsola yazılıyor
+- [x] `docs/interfaces.md`: veri formatı + algoritma için hazır gönderme kodu
+- [ ] Okan'ın algoritmasıyla gerçek test
+
+## Veri nereden geliyor? (karar)
+
+Her şey **UNO Q'dan** gelir; panel ağdaki herhangi bir tarayıcıda (laptop/telefon) açılır.
+
+| Veri | Kaynak | Adres |
+|---|---|---|
+| Isı haritası | UNO Q Linux'ta algoritma (`dsp/`) | `ws://<kart>:8765` |
+| Kamera görüntüsü | UNO Q'ya takılı USB kamera (`camera_server.py`) | `http://<kart>:8080/stream` |
+| Panel sayfası | UNO Q (veya geliştirmede laptop) | `http://<kart>:8000` |
+
+Neden: Kamera ve mikrofon dizisi aynı kart üstünde sabit durursa ısı haritası
+görüntüyle hizalı kalır. Laptop kamerası yedek: kart kamerası çalışmazsa
+laptop dizinin yanına sabitlenir ve panelde "Varsayılan kamera" seçilir.
+
+Panel kartın adresinden açılırsa WebSocket ve kamera adresleri otomatik dolar.
